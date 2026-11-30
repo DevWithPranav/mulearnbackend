@@ -19,7 +19,7 @@ from db.task import (
     UserIgLvlLink,
 )
 from db.user import User, UserSettings, Socials, UserRoleLink
-from utils.exception import CustomException
+from utils.ig_limits import get_max_interest_groups, max_interest_groups_for_level
 from utils.permission import JWTUtils
 from utils.types import (
     OrganizationType,
@@ -129,6 +129,7 @@ def get_karma_breakdown(user_id):
 class UserProfileSerializer(serializers.ModelSerializer):
     joined = serializers.DateTimeField(source="created_at")
     level = serializers.CharField(source="user_lvl_link_user.level.name", default=None)
+    max_interest_groups = serializers.SerializerMethodField()
     is_public = serializers.BooleanField(
         source="user_settings_user.is_public", default=None
     )
@@ -173,6 +174,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "profile_pic",
             "cover_pic",
             "interest_groups",
+            "max_interest_groups",
             "is_public",
             "percentile",
         )
@@ -350,6 +352,12 @@ class UserProfileSerializer(serializers.ModelSerializer):
 
     def get_intern_karma(self, obj):
         return self._karma_breakdown(obj)["intern_karma"]
+
+    def get_max_interest_groups(self, obj):
+        # Reuses the user's level row already loaded for the "level" field.
+        lvl_link = getattr(obj, "user_lvl_link_user", None)
+        level_order = lvl_link.level.level_order if lvl_link else None
+        return max_interest_groups_for_level(level_order)
 
     def get_interest_groups(self, obj):
         
@@ -631,11 +639,19 @@ class UserIgListSerializer(serializers.ModelSerializer):
 class UserIgEditSerializer(serializers.ModelSerializer):
     interest_group = serializers.ListField(write_only=True)
 
+    def validate_interest_group(self, value):
+        # Limit depends on the user's level (3, or 6 from level 5). Checked
+        # here so the view returns a normal failure response, not a 500.
+        max_igs = get_max_interest_groups(self.instance.id)
+        if len(set(value)) > max_igs:
+            raise serializers.ValidationError(
+                f"Cannot add more than {max_igs} interest groups"
+            )
+        return value
+
     def update(self, instance, validated_data):
         with transaction.atomic():
             ig_details = set(validated_data.pop("interest_group", []))
-            if len(ig_details) > 3:
-                raise CustomException("Cannot add more than 3 interest groups")
             # Only remove LEARNER-type links; preserve MENTOR/LEAD/MODERATOR assignments.
             instance.user_ig_link_user.filter(
                 assignment_type=UserIgLink.AssignmentType.LEARNER
