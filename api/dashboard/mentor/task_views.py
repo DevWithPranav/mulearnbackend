@@ -1,14 +1,18 @@
 import json
 import uuid
 
+from django.db import transaction
 from rest_framework.views import APIView
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes, OpenApiResponse, inline_serializer
 from rest_framework import serializers as s
 
+from db.mentor import SystemActionLog
 from db.task import TaskList, InterestGroup, UserIgLink
 from db.skill import TaskSkillLink
+from db.user import User
 from utils.permission import CustomizePermission, JWTUtils, role_required, mentor_active_required
 from utils.response import CustomResponse
+from utils.task_verification import build_task_snapshot, ig_lead_submission_exists, log_task_action
 from utils.types import RoleType
 from utils.utils import active_skill_ids, task_skill_links_prefetch, CommonUtils, DateTimeUtils
 
@@ -18,6 +22,16 @@ from .task_serializers import (
     MentorTaskListSerializer,
     MentorTaskUpdateSerializer,
 )
+
+def _mentor_tasks(user_id):
+    """
+    The caller's own mentor tasks. Tasks the same person submitted as an IG Lead
+    are left out: they belong to the IG task APIs, which have their own review rules.
+    """
+    return TaskList.objects.filter(
+        requested_by_id=user_id, is_deleted=False
+    ).exclude(ig_lead_submission_exists())
+
 
 def _save_task_skills(task_id, skill_ids, user_id):
     """Clear and re-create TaskSkillLink rows — mirrors admin implementation."""
@@ -93,9 +107,9 @@ class MentorTaskListCreateAPI(APIView):
     def get(self, request):
         user_id = JWTUtils.fetch_user_id(request)
 
-        queryset = TaskList.objects.select_related(
+        queryset = _mentor_tasks(user_id).select_related(
             "channel", "type", "level", "ig", "org", "requested_by"
-        ).prefetch_related(task_skill_links_prefetch()).filter(requested_by_id=user_id, is_deleted=False)
+        ).prefetch_related(task_skill_links_prefetch())
 
         approval_status = request.query_params.get("approval_status")
         if approval_status:
@@ -196,9 +210,9 @@ class MentorTaskDetailAPI(APIView):
     def get(self, request, task_id):
         user_id = JWTUtils.fetch_user_id(request)
 
-        task = TaskList.objects.select_related(
+        task = _mentor_tasks(user_id).select_related(
             "channel", "type", "level", "ig", "org", "requested_by"
-        ).filter(id=task_id, requested_by_id=user_id, is_deleted=False).first()
+        ).filter(id=task_id).first()
 
         if not task:
             return CustomResponse(
@@ -225,15 +239,6 @@ class MentorTaskDetailAPI(APIView):
     def put(self, request, task_id):
         user_id = JWTUtils.fetch_user_id(request)
 
-        task = TaskList.objects.filter(
-            id=task_id, requested_by_id=user_id, is_deleted=False
-        ).first()
-
-        if not task:
-            return CustomResponse(
-                general_message="Task not found."
-            ).get_failure_response(status_code=404)
-
         mutable_data = request.data.copy()
         mutable_data["updated_by"] = user_id
         skill_ids = mutable_data.pop("skill_ids", None)
@@ -244,25 +249,57 @@ class MentorTaskDetailAPI(APIView):
             except (json.JSONDecodeError, TypeError):
                 skill_ids = None
 
-        serializer = MentorTaskUpdateSerializer(
-            task,
-            data=mutable_data,
-            partial=True,
-            context={"user_id": user_id},
-        )
-        if not serializer.is_valid():
-            return CustomResponse(message=serializer.errors).get_failure_response()
+        actor_user = User.every.filter(id=user_id).first()
 
-        serializer.save(
-            approval_status="pending",
-            active=False,
-            rejection_reason=None,
-            reviewed_by_admin=None,
-            reviewed_at=None,
-        )
+        with transaction.atomic():
+            task = (
+                _mentor_tasks(user_id)
+                .select_for_update()
+                .select_related("ig", "requested_by")
+                .filter(id=task_id)
+                .first()
+            )
+            if not task:
+                return CustomResponse(
+                    general_message="Task not found."
+                ).get_failure_response(status_code=404)
 
-        if skill_ids is not None:
-            _save_task_skills(task_id, skill_ids, user_id)
+            old_data = build_task_snapshot(task)
+            serializer = MentorTaskUpdateSerializer(
+                task,
+                data=mutable_data,
+                partial=True,
+                context={"user_id": user_id},
+            )
+            if not serializer.is_valid():
+                return CustomResponse(message=serializer.errors).get_failure_response()
+
+            was_feedback_state = task.approval_status in ("rejected", "changes_requested")
+            task = serializer.save(
+                approval_status="pending",
+                active=False,
+                rejection_reason=None,
+                reviewed_by_admin=None,
+                reviewed_at=None,
+            )
+
+            if skill_ids is not None:
+                _save_task_skills(task_id, skill_ids, user_id)
+
+            if actor_user:
+                log_task_action(
+                    action_type=(
+                        SystemActionLog.ActionType.TASK_RESUBMIT.value
+                        if was_feedback_state
+                        else SystemActionLog.ActionType.TASK_UPDATE.value
+                    ),
+                    task=task,
+                    actor_user=actor_user,
+                    subject_user=actor_user,
+                    old_data=old_data,
+                    new_data=build_task_snapshot(task, submission_source="mentor"),
+                    remarks="Task updated by Mentor and sent for approval",
+                )
 
         return CustomResponse(
             general_message="Task updated and re-submitted for approval."
@@ -282,20 +319,15 @@ class MentorTaskDetailAPI(APIView):
     def delete(self, request, task_id):
         user_id = JWTUtils.fetch_user_id(request)
 
-        from django.db import transaction
-        from db.mentor import SystemActionLog
-        from db.user import User
-        from utils.task_verification import build_task_snapshot, log_task_action
-
         actor_user = User.every.filter(id=user_id).first()
         now = DateTimeUtils.get_current_utc_time()
 
         with transaction.atomic():
             task = (
-                TaskList.objects
+                _mentor_tasks(user_id)
                 .select_for_update()
                 .select_related("ig", "requested_by")
-                .filter(id=task_id, requested_by_id=user_id, is_deleted=False)
+                .filter(id=task_id)
                 .first()
             )
             if not task:

@@ -17,6 +17,24 @@ ALLOWED_MONTHS = [
 ALLOWED_WEEKS = ['W1', 'W2', 'W3', 'W4', 'W5']
 
 
+def voucher_tasks():
+    """Tasks a voucher may be issued for: approved and not deleted."""
+    return TaskList.objects.filter(approval_status="approved", is_deleted=False)
+
+
+def get_voucher_task_id(hashtag):
+    """Id of the one task a voucher for `hashtag` may use, or a ValidationError."""
+    task_ids = list(voucher_tasks().filter(hashtag=hashtag).values_list('id', flat=True)[:2])
+    if not task_ids:
+        if TaskList.objects.filter(hashtag=hashtag, is_deleted=False).exists():
+            raise serializers.ValidationError("This task is not approved yet")
+        raise serializers.ValidationError("Enter a valid task")
+    if len(task_ids) > 1:
+        raise serializers.ValidationError(
+            "Multiple tasks share this hashtag; contact an admin to resolve the duplicate.")
+    return task_ids[0]
+
+
 class VoucherLogCSVSerializer(serializers.ModelSerializer):
     user_id = serializers.CharField(required=True, allow_null=False)
     task_id = serializers.CharField(required=True, allow_null=False)
@@ -172,13 +190,7 @@ class VoucherLogCreateSerializer(serializers.ModelSerializer):
         return user.id
 
     def validate_task(self, value):
-        task_ids = list(TaskList.objects.filter(hashtag=value).values_list('id', flat=True)[:2])
-        if not task_ids:
-            raise serializers.ValidationError("Enter a valid task")
-        if len(task_ids) > 1:
-            raise serializers.ValidationError(
-                "Multiple tasks share this hashtag; contact an admin to resolve the duplicate.")
-        return task_ids[0]
+        return get_voucher_task_id(value)
 
     def validate_karma(self, value):
         if value <= 0:
@@ -253,13 +265,11 @@ class VoucherLogUpdateSerializer(serializers.ModelSerializer):
         return user.id
 
     def validate_hashtag(self, value):
-        task_ids = list(TaskList.objects.filter(hashtag=value).values_list('id', flat=True)[:2])
-        if not task_ids:
-            raise serializers.ValidationError("Enter a valid task")
-        if len(task_ids) > 1:
-            raise serializers.ValidationError(
-                "Multiple tasks share this hashtag; contact an admin to resolve the duplicate.")
-        return task_ids[0]
+        # Other fields of a voucher can still be corrected after its task stopped being approved.
+        task = self.instance.task if self.instance else None
+        if task and task.hashtag == value:
+            return task.id
+        return get_voucher_task_id(value)
     
     def validate_new_karma(self, value):
         if value <= 0:

@@ -4,6 +4,7 @@ from rest_framework import serializers
 
 from db.task import KarmaActivityLog, TaskList, TaskType
 from utils.permission import JWTUtils
+from utils.task_verification import requires_admin_review
 from utils.utils import DateTimeUtils
 
 
@@ -259,8 +260,11 @@ class TaskTypeCreateUpdateSerializer(serializers.ModelSerializer):
 
 class TaskAdminApprovalSerializer(serializers.ModelSerializer):
     """Mirrors the response shape AdminTaskApprovalAPI.get returns, including
-    IG cluster metadata, review feedback, and actor audit fields."""
+    IG cluster metadata, review feedback, and actor audit fields. The queryset
+    must be annotated with `submission_source` (task_source_expression)."""
     id = serializers.CharField()
+    source = serializers.CharField(source="submission_source", read_only=True)
+    requires_admin_review = serializers.SerializerMethodField()
     ig = serializers.SerializerMethodField()
     type = serializers.SerializerMethodField()
     company_name = serializers.SerializerMethodField()
@@ -273,8 +277,8 @@ class TaskAdminApprovalSerializer(serializers.ModelSerializer):
         model = TaskList
         fields = [
             "id", "title", "hashtag", "description", "karma",
-            "approval_status", "rejection_reason",
-            "ig", "type", "company_name",
+            "approval_status", "requires_admin_review", "rejection_reason",
+            "source", "ig", "type", "company_name",
             "requested_by", "requested_at",
             "reviewed_by", "reviewed_at",
             "created_by", "created_at",
@@ -298,10 +302,15 @@ class TaskAdminApprovalSerializer(serializers.ModelSerializer):
         company_profile = getattr(obj.requested_by, "company_profile", None) if obj.requested_by else None
         return company_profile.name if company_profile else None
 
+    def get_requires_admin_review(self, obj):
+        return requires_admin_review(obj)
+
     def get_requested_by(self, obj):
-        if not obj.requested_by:
+        # Event tasks save only who created them.
+        submitter = obj.requested_by or (obj.created_by if obj.event_fk_id else None)
+        if not submitter:
             return None
-        return {"id": str(obj.requested_by.id), "full_name": obj.requested_by.full_name}
+        return {"id": str(submitter.id), "full_name": submitter.full_name}
 
     def get_reviewed_by(self, obj):
         return obj.reviewed_by_admin.full_name if obj.reviewed_by_admin_id and obj.reviewed_by_admin else None

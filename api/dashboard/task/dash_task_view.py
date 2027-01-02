@@ -16,7 +16,11 @@ from db.skill import Skill, TaskSkillLink
 from utils.permission import CustomizePermission, JWTUtils, OptionalAuthentication, role_required
 from utils.response import CustomResponse
 from utils.task_verification import (
+    IG_TASKS_URL,
+    TASK_SOURCES,
     build_task_snapshot,
+    cluster_category_q,
+    ever_approved_exists,
     get_user_cluster_lead_categories,
     has_any_ig_lead_role,
     ig_lead_submission_exists,
@@ -25,6 +29,8 @@ from utils.task_verification import (
     is_ig_lead_submitted_task,
     log_task_action,
     notify_task_submitter,
+    requires_admin_review,
+    task_source_expression,
 )
 from utils.types import Events, OrganizationType, RoleType
 from utils.utils import CommonUtils, DateTimeUtils, ImportCSV
@@ -607,11 +613,10 @@ class TaskAPI(APIView):
 
             if (
                 serializer.validated_data.get("active") is True
-                and is_ig_lead_submitted_task(task)
                 and task.approval_status != "approved"
             ):
                 return CustomResponse(
-                    general_message="Pending or unapproved IG Lead tasks cannot be activated outside verification."
+                    general_message="This task is not approved. Approve it in Task Verification to make it active."
                 ).get_failure_response()
 
             old_data = build_task_snapshot(task)
@@ -691,14 +696,15 @@ class TaskAPI(APIView):
                     remarks="Task soft-deleted by staff",
                 )
 
-        if actor_user and task.requested_by_id and str(task.requested_by_id) != str(actor_user.id):
+        # A staff-created task has no submitter to notify.
+        if actor_user and (task.requested_by_id or task.event_fk_id):
             notify_task_submitter(
                 task=task,
                 actor_user=actor_user,
                 title="Task Deleted",
                 description=f'Your task "{task.title}" was deleted by {actor_user.full_name}.',
                 button="View",
-                url="/dashboard/ig/tasks/" if is_ig_lead_submitted_task(task) else None,
+                url=IG_TASKS_URL if is_ig_lead_submitted_task(task) else None,
             )
 
         return CustomResponse(
@@ -1484,8 +1490,15 @@ class AdminTaskApprovalAPI(APIView):
 
     @extend_schema(tags=['Dashboard - Task'], description="Retrieve Admin / Cluster IG Lead Task Approval Queue.",
         parameters=[
-            OpenApiParameter("approval_status", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False),
-            OpenApiParameter("source", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False),
+            OpenApiParameter(
+                "approval_status", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False,
+                enum=[choice[0] for choice in TaskList.APPROVAL_STATUS_CHOICES],
+                description="Defaults to 'pending'. Send an empty value for every status.",
+            ),
+            OpenApiParameter(
+                "source", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False,
+                enum=list(TASK_SOURCES),
+            ),
             OpenApiParameter("ig_id", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False),
             OpenApiParameter("cluster", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False),
             OpenApiParameter("level_id", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False),
@@ -1508,10 +1521,21 @@ class AdminTaskApprovalAPI(APIView):
                 general_message="You do not have permission to review this task."
             ).get_unauthorized_response()
 
-        if not admin_access and not cluster_categories:
+        approval_status = request.query_params.get("approval_status", "pending").strip().lower()
+        valid_statuses = [choice[0] for choice in TaskList.APPROVAL_STATUS_CHOICES]
+        if approval_status and approval_status not in valid_statuses:
             return CustomResponse(
-                general_message="You do not have the required role to access this page."
-            ).get_unauthorized_response()
+                general_message=f"Invalid approval_status. Allowed: {', '.join(valid_statuses)}."
+            ).get_failure_response()
+
+        # "source" is what this app sends today; "role" is kept as an alias for
+        # any other existing caller.
+        source = (request.query_params.get("source") or request.query_params.get("role") or "").strip().lower()
+        if source and source not in TASK_SOURCES:
+            return CustomResponse(
+                general_message=f"Invalid source. Allowed: {', '.join(TASK_SOURCES)}."
+            ).get_failure_response()
+
         queryset = (
             TaskList.objects
             .select_related(
@@ -1525,43 +1549,25 @@ class AdminTaskApprovalAPI(APIView):
                 "updated_by",
             )
             .filter(is_deleted=False)
+            .annotate(
+                submission_source=task_source_expression(),
+                ever_approved=ever_approved_exists(),
+            )
             .order_by("created_at")
         )
 
         if not admin_access:
-            cluster_q = Q()
-            for category in cluster_categories:
-                cluster_q |= Q(ig__category__iexact=category)
             queryset = (
                 queryset.filter(ig__isnull=False)
-                .filter(cluster_q)
+                .filter(cluster_category_q(cluster_categories, "ig__category"))
                 .filter(ig_lead_task_filter_q())
             )
 
-        approval_status = request.query_params.get("approval_status", "pending")
         if approval_status:
             queryset = queryset.filter(approval_status=approval_status)
 
-        ig_lead_log_exists = ig_lead_submission_exists()
-
-        # "source" is what this app sends today; "role" is kept as an alias for
-        # any other existing caller.
-        source = request.query_params.get("source") or request.query_params.get("role")
-
-        if source == "mentor":
-            queryset = queryset.filter(
-                requested_by__isnull=False,
-                requested_by__user_role_link_user__role__title=RoleType.MENTOR.value,
-            ).exclude(ig_lead_log_exists)
-        elif source == "company":
-            queryset = queryset.filter(
-                requested_by__isnull=False,
-                requested_by__user_role_link_user__role__title=RoleType.COMPANY.value,
-            ).exclude(ig_lead_log_exists)
-        elif source == "ig_lead":
-            queryset = queryset.filter(ig_lead_task_filter_q())
-        elif source == "admin":
-            queryset = queryset.filter(requested_by__isnull=True)
+        if source:
+            queryset = queryset.filter(submission_source=source)
 
         if ig_id := request.query_params.get("ig_id"):
             queryset = queryset.filter(ig_id=ig_id)
@@ -1572,7 +1578,10 @@ class AdminTaskApprovalAPI(APIView):
         if type_id := request.query_params.get("type_id"):
             queryset = queryset.filter(type_id=type_id)
         if requested_by_id := request.query_params.get("requested_by"):
-            queryset = queryset.filter(requested_by_id=requested_by_id)
+            queryset = queryset.filter(
+                Q(requested_by_id=requested_by_id)
+                | Q(requested_by__isnull=True, event_fk__isnull=False, created_by_id=requested_by_id)
+            )
 
         if admin_access:
             company_name = request.query_params.get("company_name")
@@ -1586,7 +1595,7 @@ class AdminTaskApprovalAPI(APIView):
                     requested_by__user_role_link_user__role__title=RoleType.MENTOR.value,
                 ).distinct()
 
-        # The role-title filters above join through a reverse FK
+        # The mentor_name filter above joins through a reverse FK
         # (requested_by__user_role_link_user__role__title); a user with more than
         # one matching UserRoleLink row would otherwise fan out into duplicate
         # TaskList rows here.
@@ -1600,6 +1609,7 @@ class AdminTaskApprovalAPI(APIView):
                 "hashtag",
                 "requested_by__company_profile__name",
                 "requested_by__full_name",
+                "created_by__full_name",
                 "ig__name",
             ],
             sort_fields={
@@ -1727,7 +1737,7 @@ class AdminTaskApprovalAPI(APIView):
                 return CustomResponse(
                     general_message="Task not found.",
                     message={"error_code": "TASK_NOT_FOUND"},
-                ).get_failure_response()
+                ).get_failure_response(status_code=404, http_status_code=status.HTTP_404_NOT_FOUND)
 
             ig_category = (task.ig.category or "").strip().lower() if task.ig else None
             cluster_access = bool(
@@ -1738,6 +1748,11 @@ class AdminTaskApprovalAPI(APIView):
             if not (admin_access or cluster_access):
                 return CustomResponse(
                     general_message="You do not have permission to review this task."
+                ).get_unauthorized_response()
+
+            if not admin_access and requires_admin_review(task):
+                return CustomResponse(
+                    general_message="This task was approved before and then edited. Only an Admin can review it."
                 ).get_unauthorized_response()
 
             if (task.requested_by_id and str(task.requested_by_id) == str(user_id)) or (
@@ -1827,7 +1842,7 @@ class AdminTaskApprovalAPI(APIView):
                 title=notif_title,
                 description=notif_desc,
                 button="View",
-                url=f"/dashboard/ig/tasks/{task.id}/" if is_ig_lead_submitted_task(task) else None,
+                url=IG_TASKS_URL if is_ig_lead_submitted_task(task) else None,
             )
 
         return CustomResponse(

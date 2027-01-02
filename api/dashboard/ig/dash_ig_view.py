@@ -196,17 +196,15 @@ class InterestGroupAPI(APIView):
                     general_message="Invalid scope parameter. Allowed value: 'lead'."
                 ).get_failure_response()
 
-            from utils.task_verification import get_user_ig_lead_igs
+            from utils.task_verification import get_manageable_igs, has_ig_task_access
 
             user_id = JWTUtils.fetch_user_id(request)
-            ig_queryset = get_user_ig_lead_igs(user_id).select_related(
+            ig_queryset = get_manageable_igs(user_id).select_related(
                 "created_by", "updated_by"
             )
             if not ig_queryset.exists():
-                # Distinguish "has no IG Lead roles" vs "led IG is inactive"
-                from utils.task_verification import get_user_ig_lead_codes
-
-                if not get_user_ig_lead_codes(user_id):
+                # Distinguish "has no lead role" vs "every IG they lead is inactive"
+                if not has_ig_task_access(user_id):
                     return CustomResponse(
                         general_message="You do not have the required role to access this page."
                     ).get_unauthorized_response()

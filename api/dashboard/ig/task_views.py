@@ -19,15 +19,17 @@ from utils.permission import CustomizePermission, JWTUtils
 from utils.response import CustomResponse
 from utils.task_verification import (
     build_task_snapshot,
-    get_user_cluster_lead_categories,
-    get_user_ig_lead_codes,
-    get_user_ig_lead_igs,
+    can_manage_ig_tasks,
+    ever_approved_exists,
+    get_manageable_igs,
+    has_ig_task_access,
     ig_lead_task_filter_q,
     is_admin_user,
-    is_ig_lead_for_ig,
+    is_cluster_lead_for_ig,
     is_ig_lead_submitted_task,
     log_task_action,
     notify_cluster_leads_for_task,
+    requires_admin_review,
 )
 from utils.types import InterestGroupStatus
 from utils.utils import CommonUtils, DateTimeUtils
@@ -37,6 +39,7 @@ from .task_serializers import (
     IGTaskCreateSerializer,
     IGTaskSerializer,
     IGTaskUpdateSerializer,
+    snapshot_names,
 )
 
 VALID_APPROVAL_STATUSES = {choice[0] for choice in TaskList.APPROVAL_STATUS_CHOICES}
@@ -102,6 +105,16 @@ def _sync_task_skills(task_id: str, skill_ids: list[str], user_id: str):
         )
 
 
+def _has_task_changes(task: TaskList, validated_data: dict, skill_ids, current_skill_ids) -> bool:
+    """True if the submitted values differ from what `task` already has."""
+    if skill_ids is not None and sorted(skill_ids) != sorted(current_skill_ids):
+        return True
+    return any(
+        (getattr(task, field) or None) != (value or None)
+        for field, value in validated_data.items()
+    )
+
+
 def _normalize_task_payload(request_data):
     """Return `(mutable_dict, has_skill_ids, skill_ids, error_response)` from JSON/QueryDict."""
     if isinstance(request_data, QueryDict):
@@ -165,7 +178,7 @@ def _base_ig_task_queryset():
 
 class IGTaskListCreateAPI(APIView):
     """
-    GET  /api/v1/dashboard/ig/tasks/ — list tasks for IGs the caller leads
+    GET  /api/v1/dashboard/ig/tasks/ — list tasks for IGs the caller leads (own IG or whole cluster)
     POST /api/v1/dashboard/ig/tasks/ — create a new inactive IG task for verification
     """
 
@@ -173,7 +186,7 @@ class IGTaskListCreateAPI(APIView):
 
     @extend_schema(
         tags=["Dashboard - Ig"],
-        description="List non-deleted tasks belonging to Interest Groups assigned to the IG Lead.",
+        description="List non-deleted tasks of the Interest Groups the caller leads, as IG Lead or Cluster IG Lead.",
         parameters=[
             OpenApiParameter("approval_status", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False),
             OpenApiParameter("ig_id", OpenApiTypes.STR, OpenApiParameter.QUERY, required=False),
@@ -188,8 +201,8 @@ class IGTaskListCreateAPI(APIView):
     )
     def get(self, request):
         user_id = JWTUtils.fetch_user_id(request)
-        led_ig_ids = list(get_user_ig_lead_igs(user_id).values_list("id", flat=True))
-        if not led_ig_ids and not get_user_ig_lead_codes(user_id):
+        led_ig_ids = list(get_manageable_igs(user_id).values_list("id", flat=True))
+        if not led_ig_ids and not has_ig_task_access(user_id):
             return CustomResponse(
                 general_message="You do not have permission to access IG tasks."
             ).get_unauthorized_response()
@@ -204,6 +217,7 @@ class IGTaskListCreateAPI(APIView):
             _base_ig_task_queryset()
             .filter(is_deleted=False, ig_id__in=led_ig_ids)
             .filter(ig_lead_task_filter_q())
+            .annotate(ever_approved=ever_approved_exists())
         )
 
         if ig_id:
@@ -275,7 +289,7 @@ class IGTaskListCreateAPI(APIView):
     @extend_schema(
         tags=["Dashboard - Ig"],
         description=(
-            "Create a new task for an Interest Group assigned to the IG Lead. "
+            "Create a new task for an Interest Group the caller leads, as IG Lead or Cluster IG Lead. "
             "New tasks are saved inactive (active=False, approval_status='pending') "
             "until verified by an Admin or the corresponding Cluster IG Lead."
         ),
@@ -302,7 +316,7 @@ class IGTaskListCreateAPI(APIView):
     )
     def post(self, request):
         user_id = JWTUtils.fetch_user_id(request)
-        if not get_user_ig_lead_codes(user_id):
+        if not has_ig_task_access(user_id):
             return CustomResponse(
                 general_message="You are not authorized as an IG Lead for this Interest Group."
             ).get_unauthorized_response()
@@ -325,7 +339,7 @@ class IGTaskListCreateAPI(APIView):
         target_ig_id = mutable_data.get("ig")
         if target_ig_id:
             target_ig = InterestGroup.objects.filter(id=target_ig_id).first()
-            if target_ig and not is_ig_lead_for_ig(user_id, target_ig):
+            if target_ig and not can_manage_ig_tasks(user_id, target_ig):
                 return CustomResponse(
                     general_message="You are not authorized as an IG Lead for this Interest Group."
                 ).get_unauthorized_response()
@@ -335,7 +349,7 @@ class IGTaskListCreateAPI(APIView):
             return CustomResponse(message=serializer.errors).get_failure_response()
 
         target_ig = serializer.validated_data["ig"]
-        if not is_ig_lead_for_ig(user_id, target_ig):
+        if not can_manage_ig_tasks(user_id, target_ig):
             return CustomResponse(
                 general_message="You are not authorized as an IG Lead for this Interest Group."
             ).get_unauthorized_response()
@@ -402,7 +416,9 @@ class IGTaskDetailAPI(APIView):
     GET    /api/v1/dashboard/ig/tasks/<task_id>/ — retrieve task detail & feedback
     PUT    /api/v1/dashboard/ig/tasks/<task_id>/ — full update & resubmit
     PATCH  /api/v1/dashboard/ig/tasks/<task_id>/ — partial update & resubmit
-    DELETE /api/v1/dashboard/ig/tasks/<task_id>/ — soft-delete unapproved task
+    DELETE /api/v1/dashboard/ig/tasks/<task_id>/ — soft-delete a task that was never approved
+
+    Editing an approved task takes it offline until an Admin reviews it again.
     """
 
     authentication_classes = [CustomizePermission]
@@ -412,14 +428,12 @@ class IGTaskDetailAPI(APIView):
         user_id: str,
         task_id: str,
         action_label: str,
-        for_write: bool = False,
         lock: bool = False,
     ):
-        if not get_user_ig_lead_codes(user_id):
-            return None, CustomResponse(
-                general_message=f"You do not have permission to {action_label} this task."
-            ).get_unauthorized_response()
-
+        # Callers check has_ig_task_access() first. With lock=True the locking read
+        # must be the transaction's first query: under MySQL REPEATABLE READ an
+        # earlier plain read would fix the snapshot, and the history checks below
+        # would miss a review that finished while this waited for the lock.
         qs = _base_ig_task_queryset()
         if lock:
             qs = qs.select_for_update()
@@ -428,7 +442,7 @@ class IGTaskDetailAPI(APIView):
             return None, CustomResponse(general_message="Task not found.").get_failure_response(
                 status_code=404, http_status_code=status.HTTP_404_NOT_FOUND
             )
-        if not task.ig or not is_ig_lead_for_ig(user_id, task.ig):
+        if not task.ig or not can_manage_ig_tasks(user_id, task.ig):
             return None, CustomResponse(
                 general_message=f"You do not have permission to {action_label} this task."
             ).get_unauthorized_response()
@@ -440,7 +454,7 @@ class IGTaskDetailAPI(APIView):
 
     def _update_task(self, request, task_id: str, partial: bool):
         user_id = JWTUtils.fetch_user_id(request)
-        if not get_user_ig_lead_codes(user_id):
+        if not has_ig_task_access(user_id):
             return CustomResponse(
                 general_message="You do not have permission to edit this task."
             ).get_unauthorized_response()
@@ -462,7 +476,7 @@ class IGTaskDetailAPI(APIView):
         target_ig_id = mutable_data.get("ig")
         if target_ig_id:
             target_ig = InterestGroup.objects.filter(id=target_ig_id).first()
-            if target_ig and not is_ig_lead_for_ig(user_id, target_ig):
+            if target_ig and not can_manage_ig_tasks(user_id, target_ig):
                 return CustomResponse(
                     general_message="You do not have permission to edit this task."
                 ).get_unauthorized_response()
@@ -471,15 +485,10 @@ class IGTaskDetailAPI(APIView):
         try:
             with transaction.atomic():
                 task, error = self._get_authorized_task(
-                    user_id, task_id, "edit", for_write=True, lock=True
+                    user_id, task_id, "edit", lock=True
                 )
                 if error:
                     return error
-
-                if task.approval_status == "approved":
-                    return CustomResponse(
-                        general_message="Cannot edit an approved task."
-                    ).get_failure_response()
 
                 serializer_cls = IGTaskUpdateSerializer if partial else IGTaskCreateSerializer
                 serializer = serializer_cls(task, data=mutable_data, partial=partial)
@@ -487,7 +496,7 @@ class IGTaskDetailAPI(APIView):
                     return CustomResponse(message=serializer.errors).get_failure_response()
 
                 new_ig = serializer.validated_data.get("ig")
-                if new_ig and not is_ig_lead_for_ig(user_id, new_ig):
+                if new_ig and not can_manage_ig_tasks(user_id, new_ig):
                     return CustomResponse(
                         general_message="You do not have permission to edit this task."
                     ).get_unauthorized_response()
@@ -500,7 +509,28 @@ class IGTaskDetailAPI(APIView):
 
                 validated_skill_ids = serializer.validated_data.pop("skill_ids", None)
                 old_data = build_task_snapshot(task)
+                was_approved = task.approval_status == "approved"
                 was_feedback_state = task.approval_status in ("rejected", "changes_requested")
+
+                # Saving the form without changing anything must not take a live task offline.
+                if was_approved and not _has_task_changes(
+                    task, serializer.validated_data, validated_skill_ids, old_data["skill_ids"]
+                ):
+                    return CustomResponse(
+                        general_message="No changes to save.",
+                        response=IGTaskSerializer(task).data,
+                    ).get_success_response()
+
+                admin_review = was_approved or requires_admin_review(task)
+                # Reviewers already know about a pending task, so an edit to it is only
+                # announced when the task needs a different reviewer than before.
+                reviewer_changed = (
+                    (effective_ig.category or "").strip().lower()
+                    != (task.ig.category or "").strip().lower()
+                ) or (
+                    str(user_id) not in (str(task.created_by_id), str(task.requested_by_id))
+                    and is_cluster_lead_for_ig(user_id, task.ig)
+                )
 
                 serializer.save(
                     approval_status="pending",
@@ -521,11 +551,12 @@ class IGTaskDetailAPI(APIView):
                     if was_feedback_state
                     else SystemActionLog.ActionType.TASK_UPDATE.value
                 )
-                remarks = (
-                    "Task resubmitted for verification"
-                    if was_feedback_state
-                    else "Task updated and submitted for verification"
-                )
+                if was_approved:
+                    remarks = "Approved task edited and sent back for Admin review"
+                elif was_feedback_state:
+                    remarks = "Task resubmitted for verification"
+                else:
+                    remarks = "Task updated and submitted for verification"
                 log_task_action(
                     action_type=action_type,
                     task=task,
@@ -540,10 +571,20 @@ class IGTaskDetailAPI(APIView):
                 message={"hashtag": ["A task with this hashtag already exists."]}
             ).get_failure_response()
 
-        notify_cluster_leads_for_task(task, actor_user, is_resubmission=True)
+        if was_approved or was_feedback_state or (reviewer_changed and not admin_review):
+            notify_cluster_leads_for_task(
+                task,
+                actor_user,
+                is_resubmission=was_feedback_state,
+                admin_review=admin_review,
+            )
 
         return CustomResponse(
-            general_message="Task updated and resubmitted for verification.",
+            general_message=(
+                "Task updated and sent to an Admin for review."
+                if admin_review
+                else "Task updated and resubmitted for verification."
+            ),
             response=IGTaskSerializer(task).data,
         ).get_success_response()
 
@@ -554,6 +595,11 @@ class IGTaskDetailAPI(APIView):
     )
     def get(self, request, task_id):
         user_id = JWTUtils.fetch_user_id(request)
+        if not has_ig_task_access(user_id):
+            return CustomResponse(
+                general_message="You do not have permission to view this task."
+            ).get_unauthorized_response()
+
         task, error = self._get_authorized_task(user_id, task_id, "view")
         if error:
             return error
@@ -579,7 +625,7 @@ class IGTaskDetailAPI(APIView):
 
     @extend_schema(
         tags=["Dashboard - Ig"],
-        description="Soft-delete an unapproved IG task and record deletion in audit history.",
+        description="Soft-delete an IG task that was never approved and record deletion in audit history.",
         responses={
             200: inline_serializer(
                 "IGTaskDeleteResponse",
@@ -593,7 +639,7 @@ class IGTaskDetailAPI(APIView):
     )
     def delete(self, request, task_id):
         user_id = JWTUtils.fetch_user_id(request)
-        if not get_user_ig_lead_codes(user_id):
+        if not has_ig_task_access(user_id):
             return CustomResponse(
                 general_message="You do not have permission to delete this task."
             ).get_unauthorized_response()
@@ -608,7 +654,7 @@ class IGTaskDetailAPI(APIView):
 
         with transaction.atomic():
             task, error = self._get_authorized_task(
-                user_id, task_id, "delete", for_write=True, lock=True
+                user_id, task_id, "delete", lock=True
             )
             if error:
                 return error
@@ -616,6 +662,11 @@ class IGTaskDetailAPI(APIView):
             if task.approval_status == "approved":
                 return CustomResponse(
                     general_message="Cannot delete an approved task."
+                ).get_failure_response()
+            # Otherwise editing an approved task first would get around the check above.
+            if requires_admin_review(task):
+                return CustomResponse(
+                    general_message="Cannot delete a task that was approved before. An Admin must review the edit."
                 ).get_failure_response()
 
             old_data = build_task_snapshot(task)
@@ -681,13 +732,9 @@ class IGTaskHistoryAPI(APIView):
             )
 
         admin_access = is_admin_user(user_id, jwt_roles)
-        cluster_categories = get_user_cluster_lead_categories(user_id)
-        ig_category = (task.ig.category or "").strip().lower() if task.ig else None
-        ig_lead_origin = is_ig_lead_submitted_task(task)
-        cluster_access = bool(ig_lead_origin and ig_category and ig_category in cluster_categories)
-        ig_lead_access = bool(ig_lead_origin and task.ig and is_ig_lead_for_ig(user_id, task.ig))
-
-        if not (admin_access or cluster_access or ig_lead_access):
+        if not admin_access and not (
+            is_ig_lead_submitted_task(task) and can_manage_ig_tasks(user_id, task.ig)
+        ):
             return CustomResponse(
                 general_message="You do not have permission to view history for this task."
             ).get_unauthorized_response()
@@ -724,7 +771,10 @@ class IGTaskHistoryAPI(APIView):
             search_fields=["action_type", "remarks", "actor_user__full_name"],
             sort_fields={"created_at": "created_at"},
         )
-        data = IGTaskAuditLogSerializer(paginated.get("queryset"), many=True).data
+        logs = list(paginated.get("queryset"))
+        data = IGTaskAuditLogSerializer(
+            logs, many=True, context={"names": snapshot_names(logs)}
+        ).data
         return CustomResponse().paginated_response(
             data=data,
             pagination=paginated.get("pagination"),

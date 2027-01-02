@@ -1,9 +1,18 @@
+import re
+from urllib.parse import urlparse
+
 from rest_framework import serializers
 
 from db.mentor import SystemActionLog
 from db.skill import Skill
-from db.task import InterestGroup, TaskList
+from db.task import Channel, Level, TaskList, TaskType
+from db.user import User
+from utils.task_verification import requires_admin_review
 from utils.types import InterestGroupStatus
+from utils.validators import validate_safe_text
+
+MAX_IG_TASK_KARMA = 100_000
+_HASHTAG_PATTERN = re.compile(r"#[^\s#]\S*")
 
 
 class IGTaskSerializer(serializers.ModelSerializer):
@@ -20,6 +29,7 @@ class IGTaskSerializer(serializers.ModelSerializer):
     created_by = serializers.SerializerMethodField()
     updated_by = serializers.SerializerMethodField()
     skills = serializers.SerializerMethodField()
+    requires_admin_review = serializers.SerializerMethodField()
 
     class Meta:
         model = TaskList
@@ -43,6 +53,7 @@ class IGTaskSerializer(serializers.ModelSerializer):
             "bonus_karma",
             "bonus_time",
             "approval_status",
+            "requires_admin_review",
             "rejection_reason",
             "reviewed_by",
             "reviewed_at",
@@ -54,6 +65,9 @@ class IGTaskSerializer(serializers.ModelSerializer):
             "updated_by",
             "updated_at",
         ]
+
+    def get_requires_admin_review(self, obj):
+        return requires_admin_review(obj)
 
     def get_channel(self, obj):
         return obj.channel.name if obj.channel_id and obj.channel else None
@@ -98,7 +112,7 @@ class _BaseIGTaskWriteSerializer(serializers.ModelSerializer):
     excluded from writable fields and enforced server-side.
     """
 
-    karma = serializers.IntegerField(min_value=1, max_value=2147483647, required=True)
+    karma = serializers.IntegerField(min_value=1, max_value=MAX_IG_TASK_KARMA, required=True)
     skill_ids = serializers.ListField(
         child=serializers.CharField(max_length=36),
         required=False,
@@ -131,6 +145,12 @@ class _BaseIGTaskWriteSerializer(serializers.ModelSerializer):
         cleaned = value.strip()
         if not cleaned:
             raise serializers.ValidationError("Hashtag cannot be empty.")
+        # Learners already use a saved hashtag, so an old one is only checked when it changes.
+        is_unchanged = self.instance and cleaned == self.instance.hashtag
+        if not is_unchanged and not _HASHTAG_PATTERN.fullmatch(cleaned):
+            raise serializers.ValidationError(
+                "Hashtag must start with '#' and cannot contain spaces."
+            )
         qs = TaskList.objects.filter(hashtag__iexact=cleaned)
         if self.instance:
             qs = qs.exclude(pk=self.instance.pk)
@@ -140,6 +160,23 @@ class _BaseIGTaskWriteSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError("This hashtag was used by a deleted task.")
             raise serializers.ValidationError("A task with this hashtag already exists.")
         return cleaned
+
+    def validate_title(self, value):
+        validate_safe_text(value)
+        return value
+
+    def validate_discord_link(self, value):
+        value = (value or "").strip()
+        if not value:
+            return None
+        try:
+            parsed = urlparse(value)
+            is_web_link = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+        except ValueError:
+            is_web_link = False
+        if not is_web_link:
+            raise serializers.ValidationError("Enter a valid link starting with http:// or https://.")
+        return value
 
     def validate_ig(self, value):
         if value.status != InterestGroupStatus.ACTIVE.value:
@@ -168,13 +205,92 @@ class IGTaskCreateSerializer(_BaseIGTaskWriteSerializer):
 class IGTaskUpdateSerializer(_BaseIGTaskWriteSerializer):
     """Update/resubmit serializer for IG Lead tasks (supports PUT and partial PATCH)."""
 
-    karma = serializers.IntegerField(min_value=1, max_value=2147483647, required=False)
+    karma = serializers.IntegerField(min_value=1, max_value=MAX_IG_TASK_KARMA, required=False)
+
+
+_SOURCE_LABELS = {
+    "ig_lead": "IG Lead",
+    "mentor": "Mentor",
+    "company": "Company",
+    "event": "Event",
+    "platform": "Admin",
+}
+_STATUS_LABELS = dict(TaskList.APPROVAL_STATUS_CHOICES)
+
+# Snapshot fields shown as saved. This is a fixed list, so an id added to the
+# snapshot later cannot reach the history screen by accident.
+_PLAIN_SNAPSHOT_FIELDS = (
+    "title",
+    "hashtag",
+    "description",
+    "karma",
+    "ig_name",
+    "ig_category",
+    "discord_link",
+    "active",
+    "rejection_reason",
+    "usage_count",
+    "variable_karma",
+    "bonus_karma",
+    "bonus_time",
+    "is_deleted",
+)
+# {snapshot id field: name shown instead}
+_NAMED_SNAPSHOT_FIELDS = {
+    "type_id": "type",
+    "level_id": "level",
+    "channel_id": "channel",
+    "requested_by_id": "requested_by",
+    "reviewed_by_admin_id": "reviewed_by",
+}
+_SNAPSHOT_USER_FIELDS = ("requested_by_id", "reviewed_by_admin_id")
+_DELETED_LABEL = "Deleted"
+
+
+def snapshot_names(logs) -> dict[str, str]:
+    """{id: name} for every id in the snapshots of `logs`, with one query per table."""
+    ids = {"type_id": set(), "level_id": set(), "channel_id": set(), "skill_ids": set(), "user": set()}
+    for log in logs:
+        for snapshot in (log.old_data, log.new_data):
+            if not isinstance(snapshot, dict):
+                continue
+            for field in ("type_id", "level_id", "channel_id"):
+                ids[field].add(snapshot.get(field))
+            ids["skill_ids"].update(snapshot.get("skill_ids") or [])
+            ids["user"].update(snapshot.get(field) for field in _SNAPSHOT_USER_FIELDS)
+
+    names = {}
+    for key, model, name_field in (
+        ("type_id", TaskType, "title"),
+        ("level_id", Level, "name"),
+        ("channel_id", Channel, "name"),
+        ("skill_ids", Skill, "name"),
+    ):
+        if wanted := ids[key] - {None, ""}:
+            names.update(
+                (str(pk), name)
+                for pk, name in model.objects.filter(id__in=wanted).values_list("id", name_field)
+            )
+    if wanted := ids["user"] - {None, ""}:
+        names.update(
+            (str(pk), full_name or muid)
+            for pk, full_name, muid in User.every.filter(id__in=wanted).values_list("id", "full_name", "muid")
+        )
+    return names
 
 
 class IGTaskAuditLogSerializer(serializers.ModelSerializer):
-    """Read serializer for task audit history entries stored in SystemActionLog."""
+    """
+    Read serializer for task audit history entries stored in SystemActionLog.
+
+    The saved snapshots hold ids; old_data and new_data show names instead. Pass
+    `names` from snapshot_names() in the context. The stored rows stay as they
+    are, because submission_source in them is what marks an IG Lead task.
+    """
 
     actor = serializers.SerializerMethodField()
+    old_data = serializers.SerializerMethodField()
+    new_data = serializers.SerializerMethodField()
 
     class Meta:
         model = SystemActionLog
@@ -187,6 +303,38 @@ class IGTaskAuditLogSerializer(serializers.ModelSerializer):
             "remarks",
             "created_at",
         ]
+
+    def get_old_data(self, obj):
+        return self._readable(obj.old_data, is_creation=False)
+
+    def get_new_data(self, obj):
+        return self._readable(obj.new_data, is_creation=not obj.old_data)
+
+    def _readable(self, snapshot, is_creation: bool):
+        if not isinstance(snapshot, dict):
+            return None
+        names = self.context.get("names", {})
+
+        def name_of(pk):
+            return names.get(str(pk), _DELETED_LABEL) if pk else None
+
+        data = {field: snapshot[field] for field in _PLAIN_SNAPSHOT_FIELDS if field in snapshot}
+        for field, shown_as in _NAMED_SNAPSHOT_FIELDS.items():
+            if field in snapshot:
+                data[shown_as] = name_of(snapshot[field])
+        if "skill_ids" in snapshot:
+            skills = sorted((name_of(pk) for pk in snapshot["skill_ids"] or []), key=str.lower)
+            data["skills"] = ", ".join(skills) or "None"
+        if "approval_status" in snapshot:
+            status = snapshot["approval_status"]
+            data["status"] = _STATUS_LABELS.get(status, status)
+
+        if is_creation:
+            # Later entries would otherwise list this as a change on every edit.
+            source = snapshot.get("submission_source")
+            data["submitted_by"] = _SOURCE_LABELS.get(source)
+            data = {key: value for key, value in data.items() if value not in (None, "")}
+        return data
 
     def get_actor(self, obj):
         if not obj.actor_user_id or not obj.actor_user:

@@ -4,7 +4,7 @@ audit logging (SystemActionLog), and task verification notifications.
 """
 import logging
 
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Case, CharField, Exists, OuterRef, Q, Value, When
 
 from api.notification.notifications_utils import NotificationUtils
 from db.mentor import SystemActionLog
@@ -18,6 +18,13 @@ logger = logging.getLogger(__name__)
 _IG_LEAD_SUFFIX = RoleType.IG_LEAD_ROLE("")
 _CLUSTER_LEAD_SUFFIX = RoleType.IG_CLUSTER_LEAD_ROLE("")
 
+# Dashboard pages the notification buttons open.
+TASK_REVIEW_URL = "/dashboard/management/tasks/task-verification"
+IG_TASKS_URL = "/dashboard/ig-tasks"
+
+# Where a task came from, as returned in the review queue's `source`.
+TASK_SOURCES = ("ig_lead", "mentor", "company", "event", "admin")
+
 
 def get_user_ig_lead_codes(user_id: str) -> list[str]:
     """Return active, verified IG codes for which `user_id` holds `{code} IGLead`."""
@@ -29,17 +36,6 @@ def get_user_ig_lead_codes(user_id: str) -> list[str]:
         role__title__endswith=_IG_LEAD_SUFFIX,
     ).values_list("role__title", flat=True)
     return sorted({title[: -len(_IG_LEAD_SUFFIX)] for title in titles if title.endswith(_IG_LEAD_SUFFIX)})
-
-
-def get_user_ig_lead_igs(user_id: str):
-    """Return active InterestGroup queryset for IGs led by `user_id`."""
-    codes = get_user_ig_lead_codes(user_id)
-    if not codes:
-        return InterestGroup.objects.none()
-    return InterestGroup.objects.filter(
-        status=InterestGroupStatus.ACTIVE.value,
-        code__in=codes,
-    )
 
 
 def is_ig_lead_for_ig(user_id: str, ig: InterestGroup) -> bool:
@@ -82,6 +78,42 @@ def get_user_cluster_lead_categories(user_id: str) -> list[str]:
         for title in titles
         if len(title) > suffix_len and title.lower().endswith(_CLUSTER_LEAD_SUFFIX.lower())
     })
+
+
+def cluster_category_q(categories: list[str], field: str = "category") -> Q:
+    """Match any of `categories` on `field`, ignoring case. `categories` must not be empty."""
+    query = Q()
+    for category in categories:
+        query |= Q(**{f"{field}__iexact": category})
+    return query
+
+
+def has_ig_task_access(user_id: str) -> bool:
+    """True if `user_id` leads at least one IG or IG cluster."""
+    return bool(get_user_ig_lead_codes(user_id) or get_user_cluster_lead_categories(user_id))
+
+
+def get_manageable_igs(user_id: str):
+    """Active IGs whose tasks `user_id` manages: IGs they lead, plus every IG in clusters they lead."""
+    query = Q()
+    if codes := get_user_ig_lead_codes(user_id):
+        query |= Q(code__in=codes)
+    if categories := get_user_cluster_lead_categories(user_id):
+        query |= cluster_category_q(categories)
+    if not query:
+        return InterestGroup.objects.none()
+    return InterestGroup.objects.filter(query, status=InterestGroupStatus.ACTIVE.value)
+
+
+def is_cluster_lead_for_ig(user_id: str, ig: InterestGroup) -> bool:
+    """True if `user_id` leads the cluster `ig` belongs to."""
+    category = (ig.category or "").strip().lower() if ig else ""
+    return bool(category) and category in get_user_cluster_lead_categories(user_id)
+
+
+def can_manage_ig_tasks(user_id: str, ig: InterestGroup) -> bool:
+    """True if `user_id` may create and edit tasks for `ig` (its IG Lead or its Cluster IG Lead)."""
+    return is_ig_lead_for_ig(user_id, ig) or is_cluster_lead_for_ig(user_id, ig)
 
 
 def is_admin_user(user_id: str, jwt_roles=None) -> bool:
@@ -135,6 +167,58 @@ def is_ig_lead_submitted_task(task: TaskList) -> bool:
     ):
         return False
     return TaskList.objects.filter(id=task.id).filter(ig_lead_task_filter_q()).exists()
+
+
+def ever_approved_exists() -> Exists:
+    """Exists subquery matching tasks that were approved at some point, from the audit history."""
+    return Exists(
+        SystemActionLog.objects.filter(
+            Q(new_data__approval_status="approved") | Q(old_data__approval_status="approved"),
+            entity_name="task_list",
+            entity_id=OuterRef("id"),
+        )
+    )
+
+
+def requires_admin_review(task: TaskList) -> bool:
+    """
+    True when `task` was approved before and has been edited since. Only an Admin
+    may review it: once it is pending again it otherwise looks like a new task,
+    which a Cluster IG Lead could approve. Stays true through later edits and
+    rejections until an Admin approves the task.
+    """
+    if task.approval_status == "approved":
+        return False
+    ever_approved = getattr(task, "ever_approved", None)
+    if ever_approved is None:
+        ever_approved = TaskList.objects.filter(id=task.id).filter(ever_approved_exists()).exists()
+    return bool(ever_approved)
+
+
+def task_source_expression() -> Case:
+    """
+    Where a task came from, decided by how it was submitted and not by the
+    submitter's roles, because one person can hold several. One of TASK_SOURCES.
+    """
+    platform_created = Exists(
+        SystemActionLog.objects.filter(
+            entity_name="task_list",
+            entity_id=OuterRef("id"),
+            action_type=SystemActionLog.ActionType.TASK_CREATE.value,
+            new_data__submission_source="platform",
+        )
+    )
+    return Case(
+        When(submitted_by_company__isnull=False, then=Value("company")),
+        When(platform_created, then=Value("admin")),
+        When(event_fk__isnull=False, then=Value("event")),
+        When(ig_lead_submission_exists(), then=Value("ig_lead")),
+        When(requested_by__isnull=True, then=Value("admin")),
+        # A company task whose company row was deleted. Mentor tasks always have an IG.
+        When(ig__isnull=True, requested_by__company_profile__isnull=False, then=Value("company")),
+        default=Value("mentor"),
+        output_field=CharField(),
+    )
 
 
 def build_task_snapshot(task: TaskList, submission_source: str = None) -> dict:
@@ -200,11 +284,30 @@ def log_task_action(
     )
 
 
-def notify_cluster_leads_for_task(task: TaskList, actor_user: User, is_resubmission: bool = False):
+def _users_with_role(**role_filter) -> list[User]:
+    return [
+        link.user
+        for link in UserRoleLink.objects.filter(
+            is_active=True,
+            verified=True,
+            revoked_at__isnull=True,
+            **role_filter,
+        ).select_related("user")
+        if link.user_id
+    ]
+
+
+def notify_cluster_leads_for_task(
+    task: TaskList,
+    actor_user: User,
+    is_resubmission: bool = False,
+    admin_review: bool = False,
+):
     """
-    Notify active Cluster IG Leads for `task.ig.category` when an IG task is
-    submitted or resubmitted. Falls back to notifying Admins if no Cluster IG Lead
-    is assigned to that cluster yet.
+    Notify the people who can review `task`: the active Cluster IG Leads of
+    `task.ig.category`, or Admins if that cluster has no other lead. With
+    `admin_review` (an approved task was edited) only Admins are notified,
+    because only they can review it.
     """
     if not task.ig or not actor_user:
         return
@@ -216,42 +319,33 @@ def notify_cluster_leads_for_task(task: TaskList, actor_user: User, is_resubmiss
         if uid
     }
     try:
-        recipient_links = UserRoleLink.objects.filter(
-            role__title__iexact=RoleType.IG_CLUSTER_LEAD_ROLE(cluster),
-            is_active=True,
-            verified=True,
-            revoked_at__isnull=True,
-        ).select_related("user")
-
-        recipients = [
-            link.user
-            for link in recipient_links
-            if link.user_id and str(link.user_id) not in excluded_ids
-        ]
-
-        if not recipients:
-            admin_links = UserRoleLink.objects.filter(
-                role__title=RoleType.ADMIN.value,
-                is_active=True,
-                verified=True,
-                revoked_at__isnull=True,
-            ).select_related("user")
+        recipients = []
+        if not admin_review:
             recipients = [
-                link.user
-                for link in admin_links
-                if link.user_id and str(link.user_id) not in excluded_ids
+                user
+                for user in _users_with_role(role__title__iexact=RoleType.IG_CLUSTER_LEAD_ROLE(cluster))
+                if str(user.id) not in excluded_ids
+            ]
+        if not recipients:
+            recipients = [
+                user
+                for user in _users_with_role(role__title=RoleType.ADMIN.value)
+                if str(user.id) not in excluded_ids
             ]
     except Exception:
         logger.exception("Failed to resolve reviewer recipients for task %s", task.id)
         return
 
-    action_label = "resubmitted" if is_resubmission else "submitted"
-    title = ("IG Task Resubmitted" if is_resubmission else "New IG Task Pending")[:50]
+    if is_resubmission:
+        title, action_label = "IG Task Resubmitted", "resubmitted"
+    elif admin_review:
+        title, action_label = "Approved IG Task Edited", "edited the approved task"
+    else:
+        title, action_label = "New IG Task Pending", "submitted"
     description = (
         f"{actor_user.full_name} {action_label} '{task.title}' "
         f"({task.ig.name}) for verification."
     )[:200]
-    url = f"/dashboard/tasks/pending/{task.id}/"[:100]
 
     seen_ids = set()
     for recipient in recipients:
@@ -264,7 +358,7 @@ def notify_cluster_leads_for_task(task: TaskList, actor_user: User, is_resubmiss
                 title=title,
                 description=description,
                 button="Review",
-                url=url,
+                url=TASK_REVIEW_URL,
                 created_by=actor_user,
             )
         except Exception:
@@ -279,20 +373,28 @@ def notify_task_submitter(
     button: str = "View",
     url: str = None,
 ):
-    """Notify the submitting IG Lead of a review decision or reviewer deletion."""
-    if not task.requested_by or not actor_user:
-        return
-    if str(task.requested_by_id) == str(actor_user.id):
+    """
+    Notify the task's creator and its last submitter of a review decision or
+    deletion. They differ when another lead edited the task, and event tasks
+    only have a creator.
+    """
+    if not actor_user:
         return
 
-    try:
-        NotificationUtils.insert_notification(
-            user=task.requested_by,
-            title=title[:50],
-            description=description[:200],
-            button=button[:10] if button else None,
-            url=url[:100] if url else None,
-            created_by=actor_user,
-        )
-    except Exception:
-        logger.exception("Failed to notify submitter %s for task %s", task.requested_by_id, task.id)
+    recipients = {
+        str(user.id): user
+        for user in (task.requested_by, task.created_by)
+        if user and str(user.id) != str(actor_user.id)
+    }
+    for user_id, user in recipients.items():
+        try:
+            NotificationUtils.insert_notification(
+                user=user,
+                title=title[:50],
+                description=description[:200],
+                button=button[:10] if button else None,
+                url=url[:100] if url else None,
+                created_by=actor_user,
+            )
+        except Exception:
+            logger.exception("Failed to notify submitter %s for task %s", user_id, task.id)

@@ -37,7 +37,9 @@ from utils.types import RoleType
 from utils.utils import DateTimeUtils
 
 
-class IGTaskVerificationTests(UnmanagedDbTestCase):
+class IGTaskTestBase(UnmanagedDbTestCase):
+    """Users, IGs and reference rows shared by the IG task tests."""
+
     MODELS = [
         User,
         Role,
@@ -179,6 +181,9 @@ class IGTaskVerificationTests(UnmanagedDbTestCase):
 
     def _anon(self):
         self.client.credentials()
+
+
+class IGTaskVerificationTests(IGTaskTestBase):
 
     def test_role_boundaries_and_dropdown_access(self):
         # Anonymous rejected on protected endpoints; allowed on public feed
@@ -353,8 +358,8 @@ class IGTaskVerificationTests(UnmanagedDbTestCase):
         self.assertEqual(h_resp.status_code, 200)
         entries = h_resp.json()["response"]["data"]
         update_entry = next(e for e in entries if e["action_type"] == SystemActionLog.ActionType.TASK_UPDATE.value)
-        self.assertEqual(update_entry["old_data"]["skill_ids"], [str(self.skill_django.id)])
-        self.assertEqual(update_entry["new_data"]["skill_ids"], [str(self.skill_drf.id)])
+        self.assertEqual(update_entry["old_data"]["skills"], "Django")
+        self.assertEqual(update_entry["new_data"]["skills"], "DRF")
 
     def test_full_verification_feedback_resubmit_and_student_visibility(self):
         # Cross-IG create denied for CRD IGLead targeting WEBDEV IG
@@ -525,31 +530,11 @@ class IGTaskVerificationTests(UnmanagedDbTestCase):
         pub_ids = [t["id"] for t in self.client.get("/api/v1/dashboard/task/list/").json()["response"]["become_expert"]]
         self.assertIn(task_id, pub_ids)
 
-        # IG Lead cannot delete, PATCH, or PUT an already-approved task
+        # IG Lead cannot delete an already-approved task (edits: see test_ig_task_review_rules)
         self._auth(self.webdev_lead, [RoleType.IG_LEAD_ROLE("WEBDEV")])
         self.assertEqual(self.client.delete(f"/api/v1/dashboard/ig/tasks/{task_id}/").status_code, 400)
-        for bad_edit in (
-            self.client.patch(f"/api/v1/dashboard/ig/tasks/{task_id}/", {"title": "Post-Approval Edit"}, format="json"),
-            self.client.put(
-                f"/api/v1/dashboard/ig/tasks/{task_id}/",
-                {
-                    "title": "Post-Approval Edit",
-                    "hashtag": "#webdev-drf-flow",
-                    "description": "Updated",
-                    "karma": 100,
-                    "ig": str(self.webdev_ig.id),
-                    "type": str(self.task_type.id),
-                },
-                format="json",
-            ),
-        ):
-            self.assertEqual(bad_edit.status_code, 400)
-            self.assertEqual(
-                bad_edit.json()["message"]["general"],
-                ["Cannot edit an approved task."],
-            )
         app_notif = Notification.objects.filter(user=self.webdev_lead, title="Task Approved").latest("created_at")
-        self.assertEqual(app_notif.url, f"/dashboard/ig/tasks/{task_id}/")
+        self.assertEqual(app_notif.url, "/dashboard/ig-tasks")
 
     def test_self_review_guard_provenance_and_soft_delete_visibility(self):
         # Give webdev_lead coder ClusterIGLead as well; verify naming matches IGLead convention
@@ -846,7 +831,7 @@ class IGTaskVerificationTests(UnmanagedDbTestCase):
         self.assertIsNone(comp_notif.url)
 
         # Deleting a mentor task notifies without IG Lead route URL; deleting an IG task keeps IG URL;
-        # missing task on TaskAPI retains 404 (matching GET/PUT/upstream dev); missing task on review retains 400
+        # missing task on TaskAPI retains 404 (matching GET/PUT/upstream dev); missing task on review is 404 too
         self.assertEqual(
             self.client.delete(f"/api/v1/dashboard/task/{mentor_task.id}/").status_code,
             200,
@@ -861,7 +846,7 @@ class IGTaskVerificationTests(UnmanagedDbTestCase):
                 {"action": "approve"},
                 format="json",
             ).status_code,
-            400,
+            404,
         )
         mentor_notif = Notification.objects.filter(user=self.mentor_only, title="Task Deleted").latest("created_at")
         self.assertIsNone(mentor_notif.url)
@@ -871,9 +856,9 @@ class IGTaskVerificationTests(UnmanagedDbTestCase):
             200,
         )
         ig_del_notif = Notification.objects.filter(user=self.webdev_colead, title="Task Deleted").latest("created_at")
-        self.assertEqual(ig_del_notif.url, "/dashboard/ig/tasks/")
+        self.assertEqual(ig_del_notif.url, "/dashboard/ig-tasks")
 
-        # Non-reviewer calling review endpoint on nonexistent task gets 403 (not 400 missing-task leak)
+        # Non-reviewer calling review endpoint on nonexistent task gets 403 (not 404 missing-task leak)
         self._auth(self.student, [RoleType.STUDENT.value])
         self.assertEqual(
             self.client.patch(

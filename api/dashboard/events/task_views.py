@@ -197,9 +197,21 @@ class EventTaskDetailAPI(APIView):
                 message=serializer.errors
             ).get_failure_response()
 
+        # An edit is the only way to send a refused task back to the review queue.
+        resubmit = {}
+        if task.approval_status in ('rejected', 'changes_requested'):
+            resubmit = {
+                'approval_status': 'pending',
+                'active': False,
+                'rejection_reason': None,
+                'reviewed_by_admin': None,
+                'reviewed_at': None,
+            }
+
         serializer.save(
             updated_by_id=user_id,
             updated_at=DateTimeUtils.get_current_utc_time(),
+            **resubmit,
         )
 
         # Re-fetch with select_related for the response

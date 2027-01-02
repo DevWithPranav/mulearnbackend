@@ -12,7 +12,7 @@ from django.http import FileResponse
 from openpyxl import load_workbook
 from rest_framework.views import APIView
 
-from db.task import VoucherLog, TaskList
+from db.task import VoucherLog
 from db.user import User
 from utils.karma_voucher import generate_karma_voucher, generate_ordered_id
 from utils.permission import CustomizePermission, JWTUtils, role_required
@@ -20,7 +20,7 @@ from utils.response import CustomResponse
 from utils.types import RoleType
 from utils.utils import DateTimeUtils
 from utils.utils import ImportCSV, CommonUtils
-from .karma_voucher_serializer import VoucherLogCSVSerializer, VoucherLogSerializer, VoucherLogCreateSerializer, \
+from .karma_voucher_serializer import voucher_tasks, VoucherLogCSVSerializer, VoucherLogSerializer, VoucherLogCreateSerializer, \
     VoucherLogUpdateSerializer, ALLOWED_MONTHS, ALLOWED_WEEKS
 from drf_spectacular.utils import extend_schema, OpenApiResponse
 
@@ -82,7 +82,7 @@ class ImportVoucherLogAPI(APIView):
         # Fetching users and tasks in bulk
         users = User.objects.filter(muid__in=users_to_fetch).values(
             'id', 'email', 'full_name', 'muid')
-        tasks = TaskList.objects.filter(
+        tasks = voucher_tasks().filter(
             hashtag__in=tasks_to_fetch).values('id', 'hashtag')
         user_dict = {
             user['muid']: (
@@ -110,7 +110,7 @@ class ImportVoucherLogAPI(APIView):
                 user_id, email, full_name = user_info
                 task_id = task_dict.get(task_hashtag)
                 if task_id is None:
-                    row['error'] = f"Invalid task hashtag: {task_hashtag}"
+                    row['error'] = f"Invalid or unapproved task hashtag: {task_hashtag}"
                     error_rows.append(row)
                 elif karma == 0:
                     row['error'] = "Karma cannot be 0"
@@ -425,7 +425,7 @@ class VoucherBaseTemplateAPI(APIView):
     def get(self, request):
         wb = load_workbook('./excel-templates/voucher_base_template.xlsx')
         ws = wb['Data Definitions']
-        hashtags = TaskList.objects.all().values_list('hashtag', flat=True)
+        hashtags = voucher_tasks().values_list('hashtag', flat=True)
         data = {
             'hashtag': hashtags,
             'month': ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
