@@ -306,8 +306,8 @@ class TaskAdminApprovalSerializer(serializers.ModelSerializer):
         return requires_admin_review(obj)
 
     def get_requested_by(self, obj):
-        # Event tasks save only who created them.
-        submitter = obj.requested_by or (obj.created_by if obj.event_fk_id else None)
+        # Event tasks save only who created them. A staff task linked to an event has no submitter.
+        submitter = obj.requested_by or (obj.created_by if obj.submission_source == "event" else None)
         if not submitter:
             return None
         return {"id": str(submitter.id), "full_name": submitter.full_name}

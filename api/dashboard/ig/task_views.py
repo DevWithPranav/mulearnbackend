@@ -26,10 +26,12 @@ from utils.task_verification import (
     ig_lead_task_filter_q,
     is_admin_user,
     is_cluster_lead_for_ig,
+    is_ig_lead_for_ig,
     is_ig_lead_submitted_task,
     log_task_action,
     notify_cluster_leads_for_task,
     requires_admin_review,
+    submitting_editor_ids,
 )
 from utils.types import InterestGroupStatus
 from utils.utils import CommonUtils, DateTimeUtils
@@ -446,6 +448,11 @@ class IGTaskDetailAPI(APIView):
             return None, CustomResponse(
                 general_message=f"You do not have permission to {action_label} this task."
             ).get_unauthorized_response()
+        # Cluster leads manage active IGs only. An IG's own lead keeps access to its tasks.
+        if task.ig.status != InterestGroupStatus.ACTIVE.value and not is_ig_lead_for_ig(user_id, task.ig):
+            return None, CustomResponse(
+                general_message=f"You do not have permission to {action_label} this task."
+            ).get_unauthorized_response()
         if not _is_ig_lead_editable_task(task):
             return None, CustomResponse(
                 general_message=f"You do not have permission to {action_label} this task."
@@ -528,7 +535,7 @@ class IGTaskDetailAPI(APIView):
                     (effective_ig.category or "").strip().lower()
                     != (task.ig.category or "").strip().lower()
                 ) or (
-                    str(user_id) not in (str(task.created_by_id), str(task.requested_by_id))
+                    str(user_id) not in submitting_editor_ids(task)
                     and is_cluster_lead_for_ig(user_id, task.ig)
                 )
 

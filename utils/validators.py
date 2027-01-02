@@ -15,7 +15,7 @@ _SCRIPT_INJECTION_PATTERN = re.compile(
     r"|javascript\s*:"
     r"|vbscript\s*:"
     r"|data\s*:\s*text/html"
-    r"|on\w+\s*=",
+    r"|\bon\w+\s*=",
     re.IGNORECASE,
 )
 

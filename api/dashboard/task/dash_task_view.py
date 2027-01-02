@@ -21,6 +21,7 @@ from utils.task_verification import (
     build_task_snapshot,
     cluster_category_q,
     ever_approved_exists,
+    has_submitter,
     get_user_cluster_lead_categories,
     has_any_ig_lead_role,
     ig_lead_submission_exists,
@@ -30,6 +31,7 @@ from utils.task_verification import (
     log_task_action,
     notify_task_submitter,
     requires_admin_review,
+    submitting_editor_ids,
     task_source_expression,
 )
 from utils.types import Events, OrganizationType, RoleType
@@ -697,7 +699,7 @@ class TaskAPI(APIView):
                 )
 
         # A staff-created task has no submitter to notify.
-        if actor_user and (task.requested_by_id or task.event_fk_id):
+        if actor_user and has_submitter(task):
             notify_task_submitter(
                 task=task,
                 actor_user=actor_user,
@@ -1580,7 +1582,7 @@ class AdminTaskApprovalAPI(APIView):
         if requested_by_id := request.query_params.get("requested_by"):
             queryset = queryset.filter(
                 Q(requested_by_id=requested_by_id)
-                | Q(requested_by__isnull=True, event_fk__isnull=False, created_by_id=requested_by_id)
+                | Q(requested_by__isnull=True, submission_source="event", created_by_id=requested_by_id)
             )
 
         if admin_access:
@@ -1755,11 +1757,9 @@ class AdminTaskApprovalAPI(APIView):
                     general_message="This task was approved before and then edited. Only an Admin can review it."
                 ).get_unauthorized_response()
 
-            if (task.requested_by_id and str(task.requested_by_id) == str(user_id)) or (
-                task.created_by_id and str(task.created_by_id) == str(user_id)
-            ):
+            if str(user_id) in submitting_editor_ids(task):
                 return CustomResponse(
-                    general_message="You cannot review your own submitted task."
+                    general_message="You cannot review a task you created or edited."
                 ).get_unauthorized_response()
 
             if task.approval_status != "pending":

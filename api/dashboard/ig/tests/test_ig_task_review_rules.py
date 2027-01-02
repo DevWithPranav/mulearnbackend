@@ -174,6 +174,69 @@ class ClusterLeadTests(IGTaskRulesBase):
         self.assertEqual(self.review(second).status_code, 200)
 
 
+    def test_editor_cannot_review_after_someone_else_saves(self):
+        other_cl = make_user("coder-cl-2", {RoleType.IG_CLUSTER_LEAD_ROLE("coder"): True})
+        for reviewer, role in (
+            (other_cl, RoleType.IG_CLUSTER_LEAD_ROLE("coder")), (self.admin, RoleType.ADMIN.value)
+        ):
+            self.as_lead()
+            task_id = self.create()
+            self.as_coder_cl()
+            self.assertEqual(self.edit(task_id, karma=900).status_code, 200)
+            self.as_lead()
+            self.assertEqual(self.edit(task_id, title="Same karma").status_code, 200)
+
+            self.as_coder_cl()
+            for action in ("approve", "reject", "request_changes"):
+                self.assertEqual(self.review(task_id, action, reason="x").status_code, 403, action)
+            self._auth(reviewer, [role])
+            self.assertEqual(self.review(task_id).status_code, 200)
+
+    def test_resubmission_skips_a_lead_who_edited(self):
+        self.as_lead()
+        task_id = self.create()
+        self.as_coder_cl()
+        self.assertEqual(self.edit(task_id, karma=900).status_code, 200)
+        self.as_admin()
+        self.assertEqual(self.review(task_id, "reject", reason="No").status_code, 200)
+        Notification.objects.all().delete()
+        self.as_lead()
+        self.assertEqual(self.edit(task_id, karma=90).status_code, 200)
+        self.assertEqual(self.titles_for(self.coder_cl), [])
+        self.assertEqual(self.titles_for(self.admin), ["IG Task Resubmitted"])
+
+    def test_edits_in_an_approved_version_do_not_count_later(self):
+        admin_lead = make_user(
+            "admin-lead", {RoleType.ADMIN.value: True, RoleType.IG_LEAD_ROLE("WEBDEV"): True}
+        )
+        self.as_lead()
+        task_id = self.create()
+        self.as_lead(admin_lead)
+        self.assertEqual(self.edit(task_id, karma=70).status_code, 200)
+        self.as_coder_cl()
+        self.assertEqual(self.review(task_id).status_code, 200)
+        self.as_lead()
+        self.assertEqual(self.edit(task_id, karma=80).status_code, 200)
+        self._auth(admin_lead, [RoleType.ADMIN.value])
+        self.assertEqual(self.review(task_id).status_code, 200)
+
+    def test_cluster_lead_loses_access_when_the_ig_is_deactivated(self):
+        self.as_lead()
+        task_id = self.create()
+        InterestGroup.objects.filter(id=self.webdev_ig.id).update(status="inactive")
+        url = f"{IG_TASKS}{task_id}/"
+        self.as_coder_cl()
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.assertEqual(self.edit(task_id, karma=1).status_code, 403)
+        self.assertEqual(self.client.delete(url).status_code, 403)
+        self.assertEqual(self.client.get(f"{url}history/").status_code, 200)
+        self.assertFalse(TaskList.objects.get(id=task_id).is_deleted)
+        # The IG's own lead keeps the access they had.
+        self.as_lead()
+        self.assertEqual(self.client.get(url).status_code, 200)
+        self.assertEqual(self.client.delete(url).status_code, 200)
+
+
 class EditApprovedTaskTests(IGTaskRulesBase):
     def test_edit_takes_task_offline_until_an_admin_approves(self):
         task_id = self.approved_task()
@@ -557,7 +620,21 @@ class ReviewQueueTests(IGTaskRulesBase):
         }
         self.assertEqual(self.client.post(STAFF_TASKS, body, format="json").status_code, 200)
         found = [t for t in self.queue("?approval_status=approved") if t["hashtag"] == "#staff-event"]
-        self.assertEqual([t["source"] for t in found], ["admin"])
+        self.assertEqual([(t["source"], t["requested_by"]) for t in found], [("admin", None)])
+        by_admin = self.queue(f"?approval_status=approved&requested_by={self.admin.id}")
+        self.assertEqual(by_admin, [])
+
+        # Deleting it does not tell its staff creator that "your task" was deleted.
+        other_admin = make_user("admin-2", {RoleType.ADMIN.value: True})
+        self._auth(other_admin, [RoleType.ADMIN.value])
+        self.assertEqual(self.client.delete(f"{STAFF_TASKS}{found[0]['id']}/").status_code, 200)
+        self.assertEqual(self.titles_for(self.admin), [])
+
+    def test_event_task_creator_hears_about_a_deletion(self):
+        self.as_admin()
+        (task,) = self.queue("?source=event")
+        self.assertEqual(self.client.delete(f"{STAFF_TASKS}{task['id']}/").status_code, 200)
+        self.assertEqual(self.titles_for(self.mentor_only), ["Task Deleted"])
 
     def test_event_task_shows_its_creator_as_submitter(self):
         self.as_admin()
@@ -597,7 +674,8 @@ class InputRuleTests(IGTaskRulesBase):
             ("hashtag", "no-hash"), ("hashtag", "#two words"), ("hashtag", "#"), ("hashtag", "##"),
             ("discord_link", "javascript:alert(1)"), ("discord_link", "ftp://example.com/x"),
             ("discord_link", "https://"), ("discord_link", "http://[bad"), ("discord_link", "discord.com/x"),
-            ("title", "<script>alert(1)</script>"), ("karma", 100_001), ("karma", 2147483647), ("karma", 0),
+            ("title", "<script>alert(1)</script>"), ("title", "<img src=x onerror=alert(1)>"),
+            ("title", '<img src="x"onerror =alert(1)>'), ("title", "<svg/onload=alert(1)>"), ("karma", 100_001), ("karma", 2147483647), ("karma", 0),
         ):
             resp = self.client.post(IG_TASKS, self.payload(**{field: value}), format="json")
             self.assertEqual(resp.status_code, 400, (field, value))
@@ -606,7 +684,7 @@ class InputRuleTests(IGTaskRulesBase):
     def test_good_values_are_accepted(self):
         self.as_lead()
         for changes in (
-            {"hashtag": "#C#-basics"}, {"hashtag": " #trimmed "}, {"karma": 100_000}, {"discord_link": None},
+            {"title": "Handle condition=true"}, {"hashtag": "#C#-basics"}, {"hashtag": " #trimmed "}, {"karma": 100_000}, {"discord_link": None},
             {"discord_link": ""}, {"discord_link": "https://discord.com/channels/1/2"},
             {"description": "Add a <script> tag to the page"},
         ):

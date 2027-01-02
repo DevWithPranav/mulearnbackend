@@ -195,6 +195,37 @@ def requires_admin_review(task: TaskList) -> bool:
     return bool(ever_approved)
 
 
+def submitting_editor_ids(task: TaskList) -> set[str]:
+    """
+    Everyone whose changes are in the version of `task` waiting for review: its
+    creator, its current submitter, and each lead who edited it since it was last
+    approved. None of them may review it. `requested_by` alone is not enough,
+    because the next lead to save the task replaces it.
+    """
+    logs = SystemActionLog.objects.filter(entity_name="task_list", entity_id=str(task.id))
+    edits = logs.filter(
+        action_type__in=[
+            SystemActionLog.ActionType.TASK_CREATE.value,
+            SystemActionLog.ActionType.TASK_UPDATE.value,
+            SystemActionLog.ActionType.TASK_RESUBMIT.value,
+        ],
+        new_data__submission_source="ig_lead",
+    )
+    last_approved_at = (
+        logs.filter(
+            action_type=SystemActionLog.ActionType.TASK_REVIEW.value,
+            new_data__approval_status="approved",
+        )
+        .order_by("-created_at")
+        .values_list("created_at", flat=True)
+        .first()
+    )
+    if last_approved_at:
+        edits = edits.filter(created_at__gte=last_approved_at)
+    editor_ids = {*edits.values_list("actor_user_id", flat=True), task.created_by_id, task.requested_by_id}
+    return {str(user_id) for user_id in editor_ids if user_id}
+
+
 def task_source_expression() -> Case:
     """
     Where a task came from, decided by how it was submitted and not by the
@@ -218,6 +249,21 @@ def task_source_expression() -> Case:
         When(ig__isnull=True, requested_by__company_profile__isnull=False, then=Value("company")),
         default=Value("mentor"),
         output_field=CharField(),
+    )
+
+
+def has_submitter(task: TaskList) -> bool:
+    """
+    False for tasks staff created themselves. Event tasks count: they save only
+    their creator. A staff task linked to an event is still a staff task.
+    """
+    if task.requested_by_id:
+        return True
+    return bool(task.event_fk_id) and (
+        TaskList.objects.filter(id=task.id)
+        .annotate(submission_source=task_source_expression())
+        .filter(submission_source="event")
+        .exists()
     )
 
 
@@ -313,12 +359,9 @@ def notify_cluster_leads_for_task(
         return
 
     cluster = (task.ig.category or "").strip().lower()
-    excluded_ids = {
-        str(uid)
-        for uid in (actor_user.id, task.created_by_id, task.requested_by_id)
-        if uid
-    }
     try:
+        # Nobody who cannot review the task, so Admins are told when that leaves no lead.
+        excluded_ids = {str(actor_user.id)} | submitting_editor_ids(task)
         recipients = []
         if not admin_review:
             recipients = [
